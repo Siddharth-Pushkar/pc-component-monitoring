@@ -1,0 +1,693 @@
+"""
+PSU & System Monitor — Integrated Dashboard
+Author: Siddharth Pushkar
+Tabs: Live Monitor | PSU PM | CPU PM | GPU PM
+"""
+
+import streamlit as st
+import psutil
+import requests
+import time
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from datetime import datetime
+import plotly.graph_objects as go
+from sklearn.ensemble import IsolationForest
+from sklearn.metrics import precision_recall_fscore_support
+import json, zlib, subprocess, math, random
+
+# ── NVIDIA GPU (pynvml) ───────────────────────────────────────────────────────
+try:
+    from pynvml import (
+        nvmlInit, nvmlDeviceGetHandleByIndex, nvmlDeviceGetName,
+        nvmlDeviceGetTemperature, NVML_TEMPERATURE_GPU,
+        nvmlDeviceGetPowerUsage, nvmlDeviceGetPowerManagementLimit,
+        nvmlDeviceGetUtilizationRates, nvmlDeviceGetMemoryInfo,
+        nvmlDeviceGetClockInfo, NVML_CLOCK_GRAPHICS, NVML_CLOCK_MEM,
+        nvmlDeviceGetFanSpeed
+    )
+    nvmlInit()
+    gpu_handle = nvmlDeviceGetHandleByIndex(0)
+    NVIDIA_AVAILABLE = True
+except Exception:
+    NVIDIA_AVAILABLE = False
+
+SERVER_URL = "http://localhost:5050"
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(page_title="PSU & System Monitor", page_icon="⚡", layout="wide")
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Barlow:wght@400;600;700&display=swap');
+html, body, [class*="css"] { font-family: 'Barlow', sans-serif; background-color: #0d0f14; color: #e2e8f0; }
+h1, h2, h3 { font-family: 'Share Tech Mono', monospace; color: #00f5c4; }
+.stMetric { background: #161b27; border: 1px solid #1e2a3a; border-radius: 8px; padding: 12px; }
+.stMetric label { color: #64748b !important; font-size: 0.75rem !important; letter-spacing: 0.1em; text-transform: uppercase; }
+div[data-testid="stHorizontalBlock"] { gap: 12px; }
+.block-container { padding: 2rem 2.5rem; }
+hr { border-color: #1e2a3a !important; }
+.ok   { color: #00f5c4; font-family: 'Share Tech Mono', monospace; font-size: 0.8rem; }
+.warn { color: #f59e0b; font-family: 'Share Tech Mono', monospace; font-size: 0.8rem; }
+.crit { color: #ef4444; font-family: 'Share Tech Mono', monospace; font-size: 0.8rem; }
+</style>
+""", unsafe_allow_html=True)
+
+# ── Session state ─────────────────────────────────────────────────────────────
+if "history" not in st.session_state:
+    st.session_state.history = {
+        "ts": [], "cpu_usage": [], "cpu_temp": [],
+        "ram": [], "gpu_temp": [], "gpu_usage": []
+    }
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ANOMALY DETECTION HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+def detect_zscore(df, sensors, threshold=3.0):
+    mask = np.zeros(len(df), dtype=bool)
+    for s in sensors:
+        v = df[s].values
+        z = np.abs((v - np.nanmean(v)) / (np.nanstd(v) + 1e-9))
+        mask[z > threshold] = True
+    return np.where(mask)[0]
+
+def detect_mad(df, sensors, threshold=3.5):
+    mask = np.zeros(len(df), dtype=bool)
+    for s in sensors:
+        v = df[s].values
+        med = np.nanmedian(v)
+        mad = np.nanmedian(np.abs(v - med)) + 1e-9
+        mask[np.abs(0.6745 * (v - med) / mad) > threshold] = True
+    return np.where(mask)[0]
+
+def detect_iforest(df, sensors, contamination=0.03):
+    X = (df[sensors] - df[sensors].mean()) / (df[sensors].std() + 1e-9)
+    preds = IsolationForest(contamination=contamination, random_state=42).fit_predict(X.values)
+    return np.where(preds == -1)[0]
+
+def detect_rolling(df, sensors, window=10, threshold=3.0):
+    mask = np.zeros(len(df), dtype=bool)
+    for s in sensors:
+        v = df[s].values
+        roll = pd.Series(v).rolling(window, min_periods=1).mean().shift(1).ffill().bfill().values
+        resid = v - roll
+        mask[np.abs(resid) > threshold * (np.std(resid) + 1e-9)] = True
+    return np.where(mask)[0]
+
+def inject_anomalies(df, sensors, fraction=0.005, magnitude=6.0, seed=42):
+    rng = np.random.RandomState(seed)
+    n   = len(df)
+    dfc = df.copy().reset_index(drop=True)
+    labels = np.zeros(n, dtype=bool)
+    idxs   = rng.choice(n, size=max(1, int(n * fraction)), replace=False)
+    means  = dfc[sensors].mean()
+    stds   = dfc[sensors].std() + 1e-9
+    for idx in idxs:
+        chosen = rng.choice(sensors, size=rng.randint(1, min(3, len(sensors)) + 1), replace=False)
+        for s in chosen:
+            if rng.rand() < 0.6:
+                dfc.at[idx, s] = means[s] + magnitude * stds[s]
+            else:
+                end = min(n, idx + rng.randint(5, 20))
+                dfc.loc[idx:end, s] += magnitude * stds[s]
+        labels[idx] = True
+    return dfc, labels
+
+def evaluate_detector(fn, df, sensors, labels):
+    t0 = time.time()
+    try:    idxs = fn(df, sensors)
+    except: return 0.0, 0.0, 0.0, 1.0, 999.0
+    rt = time.time() - t0
+    pred = np.zeros(len(df), dtype=int); pred[idxs] = 1
+    true = labels.astype(int)
+    if pred.sum() == 0 and true.sum() == 0: return 1.0, 1.0, 1.0, 0.0, rt
+    if pred.sum() == 0: return 0.0, 0.0, 0.0, 0.0, rt
+    p, r, f1, _ = precision_recall_fscore_support(true, pred, average="binary", zero_division=0)
+    fp  = int(((pred == 1) & (true == 0)).sum())
+    far = fp / (len(df) - int(true.sum()) + 1e-9)
+    return float(p), float(r), float(f1), float(far), rt
+
+@st.cache_data(show_spinner=False)
+def run_model_selection(arrays, sensors_tuple, fraction, eval_size):
+    cols    = list(sensors_tuple)
+    df_norm = pd.DataFrame({c: arrays[i] for i, c in enumerate(cols)})
+    df_eval, labels = inject_anomalies(df_norm.iloc[:eval_size], cols, fraction=fraction)
+    detectors = {
+        "IsolationForest": lambda d, s: detect_iforest(d, s, 0.03),
+        "Z-Score":         lambda d, s: detect_zscore(d, s, 3.0),
+        "MAD":             lambda d, s: detect_mad(d, s, 3.5),
+        "RollingResidual": lambda d, s: detect_rolling(d, s, 10, 3.0),
+    }
+    results = {}; rts = []
+    for name, fn in detectors.items():
+        p, r, f1, far, rt = evaluate_detector(fn, df_eval, cols, labels)
+        results[name] = {
+            "precision": round(p,3), "recall": round(r,3),
+            "f1": round(f1,3), "far": round(far,3), "runtime": round(rt,3)
+        }
+        rts.append(rt)
+    max_rt = max(1e-6, max(rts))
+    best_name, best_score = None, -1
+    for name, stats in results.items():
+        score = 0.4*stats["f1"] + 0.3*(1-stats["far"]) + 0.2*(1-min(1.0, stats["runtime"]/max_rt)) + 0.1
+        results[name]["score"] = round(score, 3)
+        if score > best_score: best_score = score; best_name = name
+    return best_name, results, round(best_score, 3)
+
+def run_detection(df_norm, sensors, best_name, contamination):
+    fn_map = {
+        "IsolationForest": lambda d, s: detect_iforest(d, s, contamination),
+        "Z-Score":         lambda d, s: detect_zscore(d, s, 3.0),
+        "MAD":             lambda d, s: detect_mad(d, s, 3.5),
+        "RollingResidual": lambda d, s: detect_rolling(d, s, 10, 3.0),
+    }
+    idxs = fn_map[best_name](df_norm, sensors)
+    mask = np.zeros(len(df_norm), dtype=bool); mask[idxs] = True
+    return mask
+
+def plot_sensors(df, sensors, mask):
+    fig, axes = plt.subplots(len(sensors), 1, figsize=(12, 3*len(sensors)), sharex=True)
+    fig.patch.set_facecolor("#0d0f14")
+    if len(sensors) == 1: axes = [axes]
+    for i, s in enumerate(sensors):
+        axes[i].set_facecolor("#161b27")
+        axes[i].plot(df.index, df[s], color="#00f5c4", linewidth=0.7, label=s)
+        if mask is not None and mask.sum() > 0:
+            axes[i].scatter(df.index[mask], df[s].iloc[mask],
+                            color="#ef4444", s=6, label="Anomaly", zorder=5)
+        axes[i].set_ylabel(s, color="#64748b", fontsize=9)
+        axes[i].tick_params(colors="#64748b")
+        axes[i].legend(loc="upper right", fontsize=8, facecolor="#161b27", labelcolor="#e2e8f0")
+        axes[i].grid(True, color="#1e2a3a", linewidth=0.5)
+        for sp in axes[i].spines.values(): sp.set_edgecolor("#1e2a3a")
+    axes[-1].set_xlabel("Sample index", color="#64748b", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+def compress_packet(sensors, anomaly_idxs, df):
+    token_map = {k: f"s{i+1}" for i, k in enumerate(sensors)}
+    pkt = {
+        "t":      str(datetime.now()),
+        "n":      int(len(df)),
+        "a":      int(len(anomaly_idxs)),
+        "sm":     {token_map[k]: round(float(df[k].mean()), 4) for k in sensors},
+        "ss":     {token_map[k]: round(float(df[k].std()),  4) for k in sensors},
+        "status": "⚠️ Fault Predicted" if len(anomaly_idxs) > 0 else "✅ Normal"
+    }
+    raw = json.dumps(pkt).encode("utf-8")
+    return pkt, raw, zlib.compress(raw)
+
+# ── Synthetic dataset generators ──────────────────────────────────────────────
+def make_cpu_dataset(n=50000):
+    t = np.arange(n)
+    rng = np.random.RandomState(1)
+    temp  = 55 + 10*np.sin(2*np.pi*t/7200) + rng.normal(0, 1, n)
+    usage = 30 + 20*np.sin(2*np.pi*t/3600) + rng.normal(0, 3, n)
+    for s, e, dt, du in [(8000,9000,18,35),(22000,22500,0,50),(35000,36000,12,0),(44000,46000,8,25)]:
+        temp[s:e]  += np.linspace(0, dt, e-s) + rng.normal(0, 2, e-s)
+        usage[s:e] += np.linspace(0, du, e-s) + rng.normal(0, 5, e-s)
+    temp  = np.clip(temp, 30, 105)
+    usage = np.clip(usage, 0, 100)
+    roll_std = pd.Series(temp).rolling(10, min_periods=1).std().fillna(0).values
+    delta    = np.diff(temp, prepend=temp[0])
+    return pd.DataFrame({
+        "cpu_temp_c":         np.round(temp, 2),
+        "cpu_usage_pct":      np.round(usage, 2),
+        "temp_rolling_std":   np.round(roll_std, 4),
+        "usage_delta":        np.round(delta, 4),
+    })
+
+def make_gpu_dataset(n=50000):
+    t = np.arange(n)
+    rng = np.random.RandomState(2)
+    temp  = 60 + 12*np.sin(2*np.pi*t/5400) + rng.normal(0, 1.5, n)
+    usage = 40 + 30*np.sin(2*np.pi*t/3600) + rng.normal(0, 5, n)
+    power = 20 + 15*np.sin(2*np.pi*t/4000) + rng.normal(0, 2, n)
+    for s, e in [(12000,13000),(28000,29000),(40000,41500)]:
+        temp[s:e]  += rng.normal(15, 3, e-s)
+        usage[s:e] += rng.normal(30, 8, e-s)
+        power[s:e] += rng.normal(20, 4, e-s)
+    temp  = np.clip(temp, 30, 100)
+    usage = np.clip(usage, 0, 100)
+    power = np.clip(power, 5, 75)
+    roll_std = pd.Series(temp).rolling(10, min_periods=1).std().fillna(0).values
+    return pd.DataFrame({
+        "gpu_temp_c":         np.round(temp, 2),
+        "gpu_usage_pct":      np.round(usage, 2),
+        "gpu_power_w":        np.round(power, 2),
+        "temp_rolling_std":   np.round(roll_std, 4),
+    })
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PM TAB RENDERER
+# ══════════════════════════════════════════════════════════════════════════════
+def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
+    st.title(f"🔬 {label} — Predictive Maintenance")
+    st.markdown("Upload pre-recorded sensor data to run anomaly detection and fault prediction.")
+    st.markdown("---")
+
+    col_up, col_cfg = st.columns([2, 1])
+    with col_up:
+        upload = st.file_uploader(f"Upload {label} CSV", type=["csv"], key=f"up_{tab_key}")
+    with col_cfg:
+        contamination   = st.slider("Contamination",               0.001, 0.20, 0.03,  0.001, key=f"cont_{tab_key}")
+        inject_fraction = st.slider("Injection fraction (eval)",   0.001, 0.02, 0.005, 0.001, key=f"inj_{tab_key}")
+        rolling_window  = st.number_input("Rolling window",        50, 2000, 200, 10,         key=f"rw_{tab_key}")
+        alert_threshold = st.slider("Fault alert threshold",       0.01,  1.0, 0.30,  0.01,  key=f"at_{tab_key}")
+
+    # Load data
+    if upload is not None:
+        df_raw = pd.read_csv(upload)
+        st.success(f"Loaded: {len(df_raw):,} rows × {len(df_raw.columns)} columns")
+    elif default_df_fn is not None:
+        df_raw = default_df_fn()
+        st.info(f"Using synthetic {label} dataset ({len(df_raw):,} rows). Upload your own CSV to replace.")
+    else:
+        st.info("👆 Upload the **psu_current_dataset.csv** file provided to begin.")
+        return
+
+    st.subheader("Dataset Preview")
+    st.dataframe(df_raw.head(8), use_container_width=True)
+
+    numeric_cols = df_raw.select_dtypes(include=[np.number]).columns.tolist()
+    preselect    = [s for s in default_sensors if s in numeric_cols] or numeric_cols[:3]
+    sensors      = st.multiselect("Select sensor columns (3–4 recommended)",
+                                  numeric_cols, default=preselect, key=f"sens_{tab_key}")
+
+    if len(sensors) < 1:
+        st.warning("Select at least one sensor column.")
+        return
+
+    df      = df_raw[sensors].copy().reset_index(drop=True)
+    df_norm = (df - df.mean()) / (df.std() + 1e-9)
+
+    if not st.button(f"🚀 Run Detection", key=f"run_{tab_key}"):
+        return
+
+    eval_size = min(5000, len(df))
+
+    with st.spinner("Evaluating models on synthetic benchmark..."):
+        arrays = tuple(df_norm[c].values for c in sensors)
+        best_name, results, best_score = run_model_selection(
+            arrays, tuple(sensors), inject_fraction, eval_size
+        )
+
+    st.success(f"✅ Best model selected: **{best_name}** (score {best_score:.3f})")
+    diag_df = pd.DataFrame(results).T[["precision","recall","f1","far","runtime","score"]]
+    st.dataframe(diag_df, use_container_width=True)
+
+    with st.spinner("Running anomaly detection on full dataset..."):
+        t0   = time.time()
+        mask = run_detection(df_norm, sensors, best_name, contamination)
+        rt   = time.time() - t0
+
+    total_anomalies = int(mask.sum())
+    st.info(f"Detected **{total_anomalies:,}** anomalies across {len(df):,} samples in {rt:.2f}s")
+
+    # Sensor plots
+    st.markdown("---")
+    st.subheader("📊 Sensor Signals with Detected Anomalies")
+    fig = plot_sensors(df, sensors, mask)
+    st.pyplot(fig); plt.close(fig)
+
+    # Health score
+    st.markdown("---")
+    st.subheader("🏥 Machine Health Assessment")
+    healthy_pct = 100 - (total_anomalies / len(df)) * 100
+
+    c1, c2, c3 = st.columns(3)
+    with c1: st.metric("Health Score",    f"{healthy_pct:.1f}%")
+    with c2: st.metric("Anomalies Found", f"{total_anomalies:,}")
+    with c3: st.metric("Total Samples",   f"{len(df):,}")
+    st.progress(max(0.0, min(1.0, healthy_pct / 100)))
+
+    if healthy_pct > 90:
+        st.success("✅ Machine Condition: Excellent — operating within normal parameters.")
+    elif healthy_pct > 70:
+        st.info("⚙️ Machine Condition: Moderate — minor anomalies present, schedule inspection.")
+    else:
+        st.error("🚨 Machine Condition: Poor — significant faults detected, immediate action required.")
+
+    # Rolling fault ratio
+    anomaly_int   = mask.astype(int)
+    rolling_sum   = np.convolve(anomaly_int, np.ones(int(rolling_window), dtype=int), mode="same")
+    rolling_ratio = rolling_sum / rolling_window
+    latest_ratio  = float(rolling_ratio[-1])
+
+    st.markdown("---")
+    st.subheader("⚠️ Fault Prediction")
+    if latest_ratio > 0.6:
+        st.error("🚨 **CRITICAL FAULT PREDICTED** — Shut down and inspect immediately.")
+        st.write("**Action:** Check for overcurrent, capacitor failure, or PSU degradation.")
+    elif latest_ratio > alert_threshold:
+        st.warning("⚠️ **MAJOR ANOMALY DETECTED** — Potential fault developing.")
+        st.write("**Action:** Schedule urgent maintenance. Inspect load stability and ripple.")
+    elif latest_ratio > 0.15:
+        st.info("🟡 **MINOR ANOMALIES** — Monitor closely.")
+        st.write("**Action:** Check sensor connections and verify load conditions.")
+    else:
+        st.success("✅ **NORMAL OPERATION** — System stable.")
+        st.write("**Recommendation:** Continue normal operation and periodic inspection.")
+
+    st.subheader("📈 Rolling Anomaly Ratio Over Time")
+    fig2, ax2 = plt.subplots(figsize=(12, 3))
+    fig2.patch.set_facecolor("#0d0f14")
+    ax2.set_facecolor("#161b27")
+    ax2.plot(rolling_ratio, color="#f59e0b", linewidth=1, label="Rolling anomaly ratio")
+    ax2.axhline(alert_threshold, color="#ef4444", linestyle="--", linewidth=1, label=f"Fault threshold ({alert_threshold})")
+    ax2.set_ylabel("Anomaly Ratio", color="#64748b", fontsize=9)
+    ax2.tick_params(colors="#64748b")
+    ax2.legend(facecolor="#161b27", labelcolor="#e2e8f0", fontsize=8)
+    ax2.grid(True, color="#1e2a3a", linewidth=0.5)
+    for sp in ax2.spines.values(): sp.set_edgecolor("#1e2a3a")
+    fig2.tight_layout()
+    st.pyplot(fig2); plt.close(fig2)
+
+    # Fault timeline annotation
+    st.subheader("🗓️ Fault Period Timeline")
+    fault_starts = np.where(np.diff(mask.astype(int), prepend=0) == 1)[0]
+    fault_ends   = np.where(np.diff(mask.astype(int), append=0) == -1)[0]
+    if len(fault_starts) > 0:
+        timeline_data = []
+        for fs, fe in zip(fault_starts[:10], fault_ends[:10]):
+            duration = fe - fs
+            severity = "Critical" if duration > 500 else "Major" if duration > 100 else "Minor"
+            timeline_data.append({"Start sample": int(fs), "End sample": int(fe),
+                                   "Duration": int(duration), "Severity": severity})
+        st.dataframe(pd.DataFrame(timeline_data), use_container_width=True)
+    else:
+        st.write("No sustained fault periods detected.")
+
+    # Compressed alert packet
+    st.markdown("---")
+    st.subheader("📦 Edge Alert Packet (Compressed)")
+    pkt, raw, compressed = compress_packet(sensors, np.where(mask)[0].tolist(), df)
+    st.json(pkt)
+    c1, c2, c3 = st.columns(3)
+    with c1: st.metric("Raw bytes",        f"{len(raw):,}")
+    with c2: st.metric("Compressed bytes",  f"{len(compressed):,}")
+    with c3: st.metric("Compression ratio", f"{len(compressed)/len(raw):.3f}")
+    st.download_button("⬇️ Download compressed packet", data=compressed,
+                       file_name=f"{tab_key}_alert_packet.bin", key=f"dl_{tab_key}")
+
+    st.markdown("---")
+    st.caption("Developed by Siddharth Pushkar — Edge-Intelligent Predictive Maintenance System")
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LIVE MONITOR HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+def fetch(endpoint):
+    try:
+        r = requests.get(f"{SERVER_URL}/{endpoint}", timeout=2)
+        return r.json()
+    except: return None
+
+def get_cpu():
+    data = {}
+    try:
+        temps = psutil.sensors_temperatures()
+        for key in ("coretemp", "acpitz", "cpu_thermal", "k10temp"):
+            if key in temps and temps[key]:
+                data["temp"] = temps[key][0].current; break
+        else: data["temp"] = None
+    except: data["temp"] = None
+    freq = psutil.cpu_freq()
+    data["freq"]     = freq.current if freq else None
+    data["usage"]    = psutil.cpu_percent(interval=0.3)
+    data["cores"]    = psutil.cpu_count(logical=False)
+    data["threads"]  = psutil.cpu_count(logical=True)
+    data["per_core"] = psutil.cpu_percent(interval=0.3, percpu=True)
+    return data
+
+def get_gpu_via_smi():
+    try:
+        result = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,temperature.gpu,utilization.gpu,utilization.memory,"
+             "power.draw,power.limit,memory.used,memory.total,clocks.gr,clocks.mem,fan.speed",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode != 0: return None
+        vals = [v.strip() for v in result.stdout.strip().split(",")]
+        if len(vals) < 11: return None
+        def sf(v, d=0.0):
+            try: return float(v)
+            except: return d
+        vu, vt = sf(vals[6]), sf(vals[7])
+        return {
+            "name": vals[0], "temp": sf(vals[1]), "usage": sf(vals[2]),
+            "power": sf(vals[4]), "power_cap": sf(vals[5]),
+            "vram_used": vu/1024, "vram_total": vt/1024,
+            "vram_pct": (vu/vt*100) if vt else 0,
+            "gfx_clk": int(sf(vals[8])), "mem_clk": int(sf(vals[9])),
+            "fan": int(sf(vals[10])) if vals[10] not in ("N/A","[N/A]") else None,
+            "simulated": False
+        }
+    except: return None
+
+def get_gpu_simulated():
+    t = time.time()
+    bt = 62 + 8*math.sin(t/30)
+    bu = 35 + 25*math.sin(t/20) + random.uniform(-5, 5)
+    bp = 18 + 12*math.sin(t/25) + random.uniform(-2, 2)
+    return {
+        "name": "NVIDIA GeForce RTX 3050 Laptop GPU (simulated)",
+        "temp": round(bt, 1), "usage": round(max(0, min(100, bu)), 1),
+        "power": round(max(8, bp), 1), "power_cap": 75.0,
+        "vram_used": round(random.uniform(0.8, 2.5), 2), "vram_total": 4.0,
+        "vram_pct": round(random.uniform(20, 62), 1),
+        "gfx_clk": random.randint(900, 1477), "mem_clk": random.randint(3000, 6000),
+        "fan": random.randint(30, 55), "simulated": True
+    }
+
+def get_gpu():
+    if NVIDIA_AVAILABLE:
+        try:
+            d = {}
+            d["name"]      = nvmlDeviceGetName(gpu_handle)
+            d["temp"]      = nvmlDeviceGetTemperature(gpu_handle, NVML_TEMPERATURE_GPU)
+            d["power"]     = nvmlDeviceGetPowerUsage(gpu_handle) / 1000
+            d["power_cap"] = nvmlDeviceGetPowerManagementLimit(gpu_handle) / 1000
+            util = nvmlDeviceGetUtilizationRates(gpu_handle)
+            d["usage"] = util.gpu
+            mem = nvmlDeviceGetMemoryInfo(gpu_handle)
+            d["vram_used"]  = mem.used / (1024**3)
+            d["vram_total"] = mem.total / (1024**3)
+            d["vram_pct"]   = (mem.used / mem.total) * 100
+            d["gfx_clk"] = nvmlDeviceGetClockInfo(gpu_handle, NVML_CLOCK_GRAPHICS)
+            d["mem_clk"]  = nvmlDeviceGetClockInfo(gpu_handle, NVML_CLOCK_MEM)
+            try:    d["fan"] = nvmlDeviceGetFanSpeed(gpu_handle)
+            except: d["fan"] = None
+            d["simulated"] = False
+            return d
+        except: pass
+    smi = get_gpu_via_smi()
+    if smi: return smi
+    return get_gpu_simulated()
+
+def get_ram():
+    m = psutil.virtual_memory()
+    return {"total": m.total/(1024**3), "used": m.used/(1024**3),
+            "avail": m.available/(1024**3), "pct": m.percent}
+
+def get_disk():
+    out = []
+    for p in psutil.disk_partitions():
+        try:
+            u = psutil.disk_usage(p.mountpoint)
+            out.append({"dev": p.device, "mp": p.mountpoint,
+                        "total": u.total/(1024**3), "used": u.used/(1024**3),
+                        "free": u.free/(1024**3), "pct": u.percent})
+        except: continue
+    return out
+
+def temp_label(t):
+    if t is None: return ""
+    if t >= 85:   return '<span class="crit">● CRITICAL</span>'
+    if t >= 70:   return '<span class="warn">● WARM</span>'
+    return '<span class="ok">● NORMAL</span>'
+
+def chart(x, y, name, color, ylabel, height=220):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=y, mode="lines", name=name,
+                             line=dict(color=color, width=2), fill="tozeroy",
+                             fillcolor=color.replace("rgb(","rgba(").replace(")",",0.1)")))
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#64748b", family="Share Tech Mono"),
+        xaxis=dict(showgrid=False, tickfont=dict(size=9)),
+        yaxis=dict(showgrid=True, gridcolor="#1e2a3a", title=ylabel, tickfont=dict(size=9)),
+        margin=dict(l=40, r=10, t=10, b=30), height=height, showlegend=False
+    )
+    return fig
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TABS
+# ══════════════════════════════════════════════════════════════════════════════
+# ── Sidebar (global) ──────────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("⚙️ Controls")
+    refresh = st.slider("Refresh interval (s)", 2, 30, 3)
+    if st.button("🔄 Refresh Now"): st.rerun()
+    st.markdown("---")
+    status = fetch("status")
+    if status:
+        st.markdown(
+            f'<span class="{"ok" if status["connected"] else "warn"}">'
+            f'{"● Connected" if status["connected"] else "● Disconnected"}</span>',
+            unsafe_allow_html=True
+        )
+        st.caption(f"Port: {status['com_port']}")
+        st.caption(f"Readings: {status['readings']}")
+    else:
+        st.markdown('<span class="crit">● server.py not running</span>', unsafe_allow_html=True)
+
+tab_live, tab_psu_pm, tab_cpu_pm, tab_gpu_pm = st.tabs([
+    "⚡ Live Monitor",
+    "🔌 PSU Predictive Maintenance",
+    "🔧 CPU Predictive Maintenance",
+    "🎮 GPU Predictive Maintenance"
+])
+
+# ── LIVE MONITOR ──────────────────────────────────────────────────────────────
+with tab_live:
+    psu_data    = fetch("current")
+    psu_history = fetch("history") or []
+    cpu  = get_cpu(); gpu = get_gpu(); ram = get_ram(); disk = get_disk()
+    now_str = datetime.now().strftime("%H:%M:%S")
+
+    h = st.session_state.history
+    h["ts"].append(now_str)
+    h["cpu_usage"].append(cpu["usage"])
+    h["cpu_temp"].append(cpu["temp"] or 0)
+    h["ram"].append(ram["pct"])
+    h["gpu_temp"].append(gpu["temp"])
+    h["gpu_usage"].append(gpu["usage"])
+    for k in h:
+        if len(h[k]) > 60: h[k] = h[k][-60:]
+
+    col1, col2 = st.columns([3, 1])
+    with col1: st.title("⚡ PSU & System Monitor")
+    with col2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if psu_data and psu_data.get("connected"):
+            st.markdown('<span class="ok">● ESP32 CONNECTED</span>', unsafe_allow_html=True)
+        else:
+            st.markdown('<span class="warn">● SERVER OFFLINE</span>', unsafe_allow_html=True)
+        st.caption(f"Last updated: {now_str}")
+    st.markdown("---")
+
+    # PSU
+    st.header("⚡ PSU 12V Rail — Live Current")
+    if psu_data:
+        amps  = psu_data.get("current", 0.0)
+        avg_a = sum(x["a"] for x in psu_history) / len(psu_history) if psu_history else 0
+        c1, c2, c3 = st.columns(3)
+        with c1: st.metric("Current Draw",          f"{amps:.3f} A")
+        with c2: st.metric("Estimated Power (12V)", f"{abs(amps)*12:.2f} W")
+        with c3: st.metric("Session Average",        f"{avg_a:.3f} A")
+        if len(psu_history) > 2:
+            xs = [x["t"] for x in psu_history]
+            ys = [x["a"] for x in psu_history]
+            st.plotly_chart(chart(xs, ys, "Current", "rgb(0,245,196)", "Amps", 200), use_container_width=True)
+        else:
+            st.info("Waiting for ESP32 readings...")
+    else:
+        st.error("⚠️ Cannot reach server.py — run `python server.py` first")
+    st.markdown("---")
+
+    # CPU
+    st.header("🔧 CPU Monitoring")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Temperature", f"{cpu['temp']:.1f}°C" if cpu["temp"] else "N/A")
+        if cpu["temp"]: st.markdown(temp_label(cpu["temp"]), unsafe_allow_html=True)
+    with c2:
+        prev = h["cpu_usage"][-2] if len(h["cpu_usage"]) > 1 else None
+        st.metric("Usage", f"{cpu['usage']:.1f}%", delta=f"{cpu['usage']-prev:.1f}%" if prev else None)
+    with c3: st.metric("Frequency",     f"{cpu['freq']:.0f} MHz" if cpu["freq"] else "N/A")
+    with c4: st.metric("Cores/Threads", f"{cpu['cores']} / {cpu['threads']}")
+    if cpu["per_core"]:
+        st.subheader("Core Breakdown")
+        cols = st.columns(min(8, len(cpu["per_core"])))
+        for i, (col, u) in enumerate(zip(cols, cpu["per_core"])): col.metric(f"Core {i}", f"{u:.0f}%")
+    if cpu["temp"]:
+        st.plotly_chart(chart(h["ts"], h["cpu_temp"], "CPU Temp", "rgb(239,68,68)", "°C"), use_container_width=True)
+    st.markdown("---")
+
+    # GPU
+    st.header("🎮 GPU Monitoring")
+    if gpu.get("simulated"):
+        st.caption("⚠️ Simulated RTX 3050 data — live GPU access unavailable")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Temperature", f"{gpu['temp']}°C")
+        st.markdown(temp_label(gpu["temp"]), unsafe_allow_html=True)
+    with c2: st.metric("GPU Usage",  f"{gpu['usage']}%")
+    with c3: st.metric("Power",      f"{gpu['power']:.1f}W / {gpu['power_cap']:.1f}W")
+    with c4: st.metric("Fan Speed",  f"{gpu['fan']}%" if gpu["fan"] else "N/A")
+    c1, c2, c3 = st.columns(3)
+    with c1: st.metric("VRAM",           f"{gpu['vram_used']:.2f} / {gpu['vram_total']:.2f} GB")
+    with c2: st.metric("Graphics Clock", f"{gpu['gfx_clk']} MHz")
+    with c3: st.metric("Memory Clock",   f"{gpu['mem_clk']} MHz")
+    st.progress(min(gpu["vram_pct"]/100, 1.0))
+    if len(h["gpu_temp"]) > 1:
+        col1, col2 = st.columns(2)
+        with col1: st.plotly_chart(chart(h["ts"][-len(h["gpu_temp"]):],  h["gpu_temp"],  "GPU Temp",  "rgb(34,197,94)",  "°C"), use_container_width=True)
+        with col2: st.plotly_chart(chart(h["ts"][-len(h["gpu_usage"]):], h["gpu_usage"], "GPU Usage", "rgb(59,130,246)", "%"),  use_container_width=True)
+    st.markdown("---")
+
+    # RAM
+    st.header("💾 RAM Monitoring")
+    c1, c2, c3 = st.columns(3)
+    with c1: st.metric("Used",      f"{ram['used']:.2f} / {ram['total']:.2f} GB")
+    with c2: st.metric("Usage",     f"{ram['pct']:.1f}%")
+    with c3: st.metric("Available", f"{ram['avail']:.2f} GB")
+    st.progress(ram["pct"]/100)
+    st.plotly_chart(chart(h["ts"], h["ram"], "RAM", "rgb(168,85,247)", "%"), use_container_width=True)
+    st.markdown("---")
+
+    # Disk
+    st.header("💿 Disk Monitoring")
+    for d in disk:
+        st.subheader(f"📁 {d['dev']} ({d['mp']})")
+        c1, c2, c3 = st.columns(3)
+        with c1: st.metric("Total", f"{d['total']:.2f} GB")
+        with c2: st.metric("Used",  f"{d['used']:.2f} GB ({d['pct']:.1f}%)")
+        with c3: st.metric("Free",  f"{d['free']:.2f} GB")
+        st.progress(d["pct"]/100)
+
+    st.session_state.active_tab = "live"
+
+with tab_psu_pm:
+    render_pm_tab(
+        "psu",
+        ["current_amps", "rolling_std", "delta_current", "power_watts"],
+        "PSU 12V Rail",
+        default_df_fn=None  # user uploads psu_current_dataset.csv
+    )
+
+with tab_cpu_pm:
+    render_pm_tab(
+        "cpu",
+        ["cpu_temp_c", "cpu_usage_pct", "temp_rolling_std", "usage_delta"],
+        "CPU",
+        default_df_fn=make_cpu_dataset
+    )
+
+with tab_gpu_pm:
+    render_pm_tab(
+        "gpu",
+        ["gpu_temp_c", "gpu_usage_pct", "gpu_power_w", "temp_rolling_std"],
+        "GPU",
+        default_df_fn=make_gpu_dataset
+    )
+
+# ── Auto-refresh only when on live tab ───────────────────────────────────────
+if st.session_state.get("active_tab") == "live":
+    time.sleep(refresh)
+    st.rerun()
