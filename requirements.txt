@@ -1,0 +1,14 @@
+# Core app dependencies for the PC monitoring system
+streamlit
+psutil
+requests
+numpy
+pandas
+matplotlib
+plotly
+scikit-learn
+paho-mqtt
+Flask
+Flask-Cors
+pyserial
+pynvml
