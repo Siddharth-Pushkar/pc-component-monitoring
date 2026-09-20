@@ -43,10 +43,57 @@ st.set_page_config(page_title="PSU & System Monitor", page_icon="⚡", layout="w
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Barlow:wght@400;600;700&display=swap');
-html, body, [class*="css"] { font-family: 'Barlow', sans-serif; background-color: #0d0f14; color: #e2e8f0; }
+
+/* ── Global ── */
+html, body, [class*="css"] {
+    font-family: 'Barlow', sans-serif;
+    background-color: #0d0f14;
+    color: #e2e8f0;
+}
 h1, h2, h3 { font-family: 'Share Tech Mono', monospace; color: #00f5c4; }
-.stMetric { background: #161b27; border: 1px solid #1e2a3a; border-radius: 8px; padding: 12px; }
-.stMetric label { color: #64748b !important; font-size: 0.75rem !important; letter-spacing: 0.1em; text-transform: uppercase; }
+
+/* ── Live monitor metric boxes — dark theme kept ── */
+div[data-testid="stMetric"] {
+    background: #161b27;
+    border: 1px solid #1e2a3a;
+    border-radius: 8px;
+    padding: 12px;
+}
+div[data-testid="stMetric"] label {
+    color: #64748b !important;
+    font-size: 0.75rem !important;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+div[data-testid="stMetric"] [data-testid="metric-container"] > div:nth-child(2) {
+    color: #e2e8f0 !important;
+    font-family: 'Share Tech Mono', monospace;
+    font-size: 1.5rem !important;
+}
+
+/* ── PM tab metric boxes — WHITE / light theme ── */
+.pm-metric-box {
+    background: #ffffff;
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    padding: 14px 18px;
+    margin-bottom: 8px;
+}
+.pm-metric-label {
+    color: #6b7280;
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-family: 'Barlow', sans-serif;
+    margin-bottom: 4px;
+}
+.pm-metric-value {
+    color: #111827;
+    font-size: 1.5rem;
+    font-family: 'Share Tech Mono', monospace;
+    font-weight: 600;
+}
+
 div[data-testid="stHorizontalBlock"] { gap: 12px; }
 .block-container { padding: 2rem 2.5rem; }
 hr { border-color: #1e2a3a !important; }
@@ -168,24 +215,56 @@ def run_detection(df_norm, sensors, best_name, contamination):
     mask = np.zeros(len(df_norm), dtype=bool); mask[idxs] = True
     return mask
 
+# ── Light-theme matplotlib plots for PM tabs ──────────────────────────────────
 def plot_sensors(df, sensors, mask):
-    fig, axes = plt.subplots(len(sensors), 1, figsize=(12, 3*len(sensors)), sharex=True)
-    fig.patch.set_facecolor("#0d0f14")
+    fig, axes = plt.subplots(len(sensors), 1, figsize=(12, 3.5*len(sensors)), sharex=True)
+    fig.patch.set_facecolor("#ffffff")
     if len(sensors) == 1: axes = [axes]
     for i, s in enumerate(sensors):
-        axes[i].set_facecolor("#161b27")
-        axes[i].plot(df.index, df[s], color="#00f5c4", linewidth=0.7, label=s)
+        axes[i].set_facecolor("#f8fafc")
+        axes[i].plot(df.index, df[s], color="#2563eb", linewidth=0.9, label=s)
         if mask is not None and mask.sum() > 0:
             axes[i].scatter(df.index[mask], df[s].iloc[mask],
-                            color="#ef4444", s=6, label="Anomaly", zorder=5)
-        axes[i].set_ylabel(s, color="#64748b", fontsize=9)
-        axes[i].tick_params(colors="#64748b")
-        axes[i].legend(loc="upper right", fontsize=8, facecolor="#161b27", labelcolor="#e2e8f0")
-        axes[i].grid(True, color="#1e2a3a", linewidth=0.5)
-        for sp in axes[i].spines.values(): sp.set_edgecolor("#1e2a3a")
-    axes[-1].set_xlabel("Sample index", color="#64748b", fontsize=9)
-    fig.tight_layout()
+                            color="#dc2626", s=8, label="Anomaly", zorder=5)
+        axes[i].set_ylabel(s, color="#111827", fontsize=11, fontweight="bold")
+        axes[i].tick_params(colors="#374151", labelsize=10)
+        axes[i].legend(loc="upper right", fontsize=10,
+                       facecolor="#ffffff", edgecolor="#d1d5db", labelcolor="#111827")
+        axes[i].grid(True, color="#e5e7eb", linewidth=0.6)
+        for sp in axes[i].spines.values(): sp.set_edgecolor("#d1d5db")
+    axes[-1].set_xlabel("Sample Index", color="#111827", fontsize=11, fontweight="bold")
+    fig.tight_layout(pad=1.5)
     return fig
+
+def plot_rolling_ratio(rolling_ratio, alert_threshold):
+    fig, ax = plt.subplots(figsize=(12, 3.5))
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#f8fafc")
+    ax.plot(rolling_ratio, color="#d97706", linewidth=1.5, label="Rolling anomaly ratio")
+    ax.axhline(alert_threshold, color="#dc2626", linestyle="--",
+               linewidth=1.5, label=f"Fault threshold ({alert_threshold})")
+    ax.fill_between(range(len(rolling_ratio)), rolling_ratio,
+                    alpha=0.15, color="#d97706")
+    ax.set_ylabel("Anomaly Ratio (0 – 1)", color="#111827", fontsize=11, fontweight="bold")
+    ax.set_xlabel("Sample Index", color="#111827", fontsize=11, fontweight="bold")
+    ax.tick_params(colors="#374151", labelsize=10)
+    ax.legend(facecolor="#ffffff", edgecolor="#d1d5db",
+              labelcolor="#111827", fontsize=10)
+    ax.set_ylim(0, max(rolling_ratio.max() * 1.15, alert_threshold * 1.3))
+    ax.grid(True, color="#e5e7eb", linewidth=0.6)
+    for sp in ax.spines.values(): sp.set_edgecolor("#d1d5db")
+    fig.tight_layout(pad=1.5)
+    return fig
+
+def pm_metric(label, value):
+    """Render a white-background metric card in PM tabs."""
+    st.markdown(
+        f'<div class="pm-metric-box">'
+        f'<div class="pm-metric-label">{label}</div>'
+        f'<div class="pm-metric-value">{value}</div>'
+        f'</div>',
+        unsafe_allow_html=True
+    )
 
 def compress_packet(sensors, anomaly_idxs, df):
     token_map = {k: f"s{i+1}" for i, k in enumerate(sensors)}
@@ -214,10 +293,10 @@ def make_cpu_dataset(n=50000):
     roll_std = pd.Series(temp).rolling(10, min_periods=1).std().fillna(0).values
     delta    = np.diff(temp, prepend=temp[0])
     return pd.DataFrame({
-        "cpu_temp_c":         np.round(temp, 2),
-        "cpu_usage_pct":      np.round(usage, 2),
-        "temp_rolling_std":   np.round(roll_std, 4),
-        "usage_delta":        np.round(delta, 4),
+        "cpu_temp_c":       np.round(temp, 2),
+        "cpu_usage_pct":    np.round(usage, 2),
+        "temp_rolling_std": np.round(roll_std, 4),
+        "usage_delta":      np.round(delta, 4),
     })
 
 def make_gpu_dataset(n=50000):
@@ -235,10 +314,10 @@ def make_gpu_dataset(n=50000):
     power = np.clip(power, 5, 75)
     roll_std = pd.Series(temp).rolling(10, min_periods=1).std().fillna(0).values
     return pd.DataFrame({
-        "gpu_temp_c":         np.round(temp, 2),
-        "gpu_usage_pct":      np.round(usage, 2),
-        "gpu_power_w":        np.round(power, 2),
-        "temp_rolling_std":   np.round(roll_std, 4),
+        "gpu_temp_c":       np.round(temp, 2),
+        "gpu_usage_pct":    np.round(usage, 2),
+        "gpu_power_w":      np.round(power, 2),
+        "temp_rolling_std": np.round(roll_std, 4),
     })
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -253,10 +332,10 @@ def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
     with col_up:
         upload = st.file_uploader(f"Upload {label} CSV", type=["csv"], key=f"up_{tab_key}")
     with col_cfg:
-        contamination   = st.slider("Contamination",               0.001, 0.20, 0.03,  0.001, key=f"cont_{tab_key}")
-        inject_fraction = st.slider("Injection fraction (eval)",   0.001, 0.02, 0.005, 0.001, key=f"inj_{tab_key}")
-        rolling_window  = st.number_input("Rolling window",        50, 2000, 200, 10,         key=f"rw_{tab_key}")
-        alert_threshold = st.slider("Fault alert threshold",       0.01,  1.0, 0.30,  0.01,  key=f"at_{tab_key}")
+        contamination   = st.slider("Contamination",             0.001, 0.20, 0.03,  0.001, key=f"cont_{tab_key}")
+        inject_fraction = st.slider("Injection fraction (eval)", 0.001, 0.02, 0.005, 0.001, key=f"inj_{tab_key}")
+        rolling_window  = st.number_input("Rolling window",      50, 2000, 200, 10,         key=f"rw_{tab_key}")
+        alert_threshold = st.slider("Fault alert threshold",     0.01,  1.0, 0.30,  0.01,  key=f"at_{tab_key}")
 
     # Load data
     if upload is not None:
@@ -307,21 +386,21 @@ def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
     total_anomalies = int(mask.sum())
     st.info(f"Detected **{total_anomalies:,}** anomalies across {len(df):,} samples in {rt:.2f}s")
 
-    # Sensor plots
+    # ── Sensor plots (light theme) ────────────────────────────────────────────
     st.markdown("---")
     st.subheader("📊 Sensor Signals with Detected Anomalies")
     fig = plot_sensors(df, sensors, mask)
     st.pyplot(fig); plt.close(fig)
 
-    # Health score
+    # ── Health score (white metric boxes) ─────────────────────────────────────
     st.markdown("---")
     st.subheader("🏥 Machine Health Assessment")
     healthy_pct = 100 - (total_anomalies / len(df)) * 100
 
     c1, c2, c3 = st.columns(3)
-    with c1: st.metric("Health Score",    f"{healthy_pct:.1f}%")
-    with c2: st.metric("Anomalies Found", f"{total_anomalies:,}")
-    with c3: st.metric("Total Samples",   f"{len(df):,}")
+    with c1: pm_metric("Health Score",    f"{healthy_pct:.1f}%")
+    with c2: pm_metric("Anomalies Found", f"{total_anomalies:,}")
+    with c3: pm_metric("Total Samples",   f"{len(df):,}")
     st.progress(max(0.0, min(1.0, healthy_pct / 100)))
 
     if healthy_pct > 90:
@@ -331,7 +410,7 @@ def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
     else:
         st.error("🚨 Machine Condition: Poor — significant faults detected, immediate action required.")
 
-    # Rolling fault ratio
+    # ── Rolling fault ratio ───────────────────────────────────────────────────
     anomaly_int   = mask.astype(int)
     rolling_sum   = np.convolve(anomaly_int, np.ones(int(rolling_window), dtype=int), mode="same")
     rolling_ratio = rolling_sum / rolling_window
@@ -353,20 +432,10 @@ def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
         st.write("**Recommendation:** Continue normal operation and periodic inspection.")
 
     st.subheader("📈 Rolling Anomaly Ratio Over Time")
-    fig2, ax2 = plt.subplots(figsize=(12, 3))
-    fig2.patch.set_facecolor("#0d0f14")
-    ax2.set_facecolor("#161b27")
-    ax2.plot(rolling_ratio, color="#f59e0b", linewidth=1, label="Rolling anomaly ratio")
-    ax2.axhline(alert_threshold, color="#ef4444", linestyle="--", linewidth=1, label=f"Fault threshold ({alert_threshold})")
-    ax2.set_ylabel("Anomaly Ratio", color="#64748b", fontsize=9)
-    ax2.tick_params(colors="#64748b")
-    ax2.legend(facecolor="#161b27", labelcolor="#e2e8f0", fontsize=8)
-    ax2.grid(True, color="#1e2a3a", linewidth=0.5)
-    for sp in ax2.spines.values(): sp.set_edgecolor("#1e2a3a")
-    fig2.tight_layout()
+    fig2 = plot_rolling_ratio(rolling_ratio, alert_threshold)
     st.pyplot(fig2); plt.close(fig2)
 
-    # Fault timeline annotation
+    # ── Fault timeline ────────────────────────────────────────────────────────
     st.subheader("🗓️ Fault Period Timeline")
     fault_starts = np.where(np.diff(mask.astype(int), prepend=0) == 1)[0]
     fault_ends   = np.where(np.diff(mask.astype(int), append=0) == -1)[0]
@@ -381,15 +450,15 @@ def render_pm_tab(tab_key, default_sensors, label, default_df_fn=None):
     else:
         st.write("No sustained fault periods detected.")
 
-    # Compressed alert packet
+    # ── Compressed alert packet ───────────────────────────────────────────────
     st.markdown("---")
     st.subheader("📦 Edge Alert Packet (Compressed)")
     pkt, raw, compressed = compress_packet(sensors, np.where(mask)[0].tolist(), df)
     st.json(pkt)
     c1, c2, c3 = st.columns(3)
-    with c1: st.metric("Raw bytes",        f"{len(raw):,}")
-    with c2: st.metric("Compressed bytes",  f"{len(compressed):,}")
-    with c3: st.metric("Compression ratio", f"{len(compressed)/len(raw):.3f}")
+    with c1: pm_metric("Raw bytes",        f"{len(raw):,}")
+    with c2: pm_metric("Compressed bytes",  f"{len(compressed):,}")
+    with c3: pm_metric("Compression ratio", f"{len(compressed)/len(raw):.3f}")
     st.download_button("⬇️ Download compressed packet", data=compressed,
                        file_name=f"{tab_key}_alert_packet.bin", key=f"dl_{tab_key}")
 
@@ -526,9 +595,8 @@ def chart(x, y, name, color, ylabel, height=220):
     return fig
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TABS
+# SIDEBAR (global)
 # ══════════════════════════════════════════════════════════════════════════════
-# ── Sidebar (global) ──────────────────────────────────────────────────────────
 with st.sidebar:
     st.header("⚙️ Controls")
     refresh = st.slider("Refresh interval (s)", 2, 30, 3)
@@ -546,6 +614,9 @@ with st.sidebar:
     else:
         st.markdown('<span class="crit">● server.py not running</span>', unsafe_allow_html=True)
 
+# ══════════════════════════════════════════════════════════════════════════════
+# TABS
+# ══════════════════════════════════════════════════════════════════════════════
 tab_live, tab_psu_pm, tab_cpu_pm, tab_gpu_pm = st.tabs([
     "⚡ Live Monitor",
     "🔌 PSU Predictive Maintenance",
@@ -663,12 +734,13 @@ with tab_live:
 
     st.session_state.active_tab = "live"
 
+# ── PM TABS ───────────────────────────────────────────────────────────────────
 with tab_psu_pm:
     render_pm_tab(
         "psu",
         ["current_amps", "rolling_std", "delta_current", "power_watts"],
         "PSU 12V Rail",
-        default_df_fn=None  # user uploads psu_current_dataset.csv
+        default_df_fn=None
     )
 
 with tab_cpu_pm:
@@ -687,7 +759,7 @@ with tab_gpu_pm:
         default_df_fn=make_gpu_dataset
     )
 
-# ── Auto-refresh only when on live tab ───────────────────────────────────────
+# ── Auto-refresh only on live tab ─────────────────────────────────────────────
 if st.session_state.get("active_tab") == "live":
     time.sleep(refresh)
     st.rerun()
