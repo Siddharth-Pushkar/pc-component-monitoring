@@ -159,12 +159,19 @@ def fetch(endpoint):
 
 def get_cpu():
     data = {"temp": None}
+    # Try psutil first (works on Linux)
     try:
         temps = psutil.sensors_temperatures()
         for key in ("coretemp","acpitz","cpu_thermal","k10temp"):
             if key in temps and temps[key]:
                 data["temp"] = temps[key][0].current; break
     except: pass
+    # Fall back to WinTmp on Windows (requires admin)
+    if data["temp"] is None:
+        try:
+            import WinTmp
+            data["temp"] = WinTmp.CPU_Temp()
+        except: pass
     freq = psutil.cpu_freq()
     data["freq"]     = freq.current if freq else None
     data["usage"]    = psutil.cpu_percent(interval=0.1)
